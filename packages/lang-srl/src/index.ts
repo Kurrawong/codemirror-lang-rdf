@@ -130,7 +130,7 @@ export function variablesInDataBlocks(state: EditorState): { from: number; to: n
   return found;
 }
 
-/** SRL (the SPARQL Rule Language). */
+/** SRL (SPARQL-RL). */
 export function srl(options: SrlOptions = {}): LanguageSupport {
   const source = sparqlCompletionSource({ ...options, dialect: 'srl' });
   const tuples = options.tuples ?? true;

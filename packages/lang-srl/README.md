@@ -1,6 +1,6 @@
 # @kurrawongai/codemirror-lang-srl
 
-SRL (SPARQL Rule Language) support for CodeMirror 6, with highlighting,
+SRL (SPARQL-RL) support for CodeMirror 6, with highlighting,
 folding, indentation, completion, and helpers for locating rules and data blocks.
 
 The SPARQL 1.2 RL specification targeted by this package is a W3C Working

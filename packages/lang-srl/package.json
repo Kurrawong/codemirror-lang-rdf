@@ -1,7 +1,7 @@
 {
   "name": "@kurrawongai/codemirror-lang-srl",
   "version": "0.9.0",
-  "description": "SRL (SPARQL Rule Language) support for CodeMirror 6, on the SPARQL 1.2 Lezer grammar",
+  "description": "SRL (SPARQL-RL) support for CodeMirror 6, on the SPARQL 1.2 Lezer grammar",
   "license": "MIT",
   "publishConfig": {
     "access": "public"

@@ -1,7 +1,7 @@
 # codemirror-lang-rdf
 
 CodeMirror 6 language support and Lezer parsers for RDF 1.2, SPARQL 1.2,
-and SRL (SPARQL Rule Language). Includes highlighting, folding, indentation,
+and SRL (SPARQL-RL). Includes highlighting, folding, indentation,
 and completion for Turtle, TriG, SPARQL, and SRL.
 
 ## Demo
