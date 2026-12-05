@@ -1,5 +1,12 @@
 # @kurrawongai/codemirror-lang-srl
 
+## 0.9.1
+
+### Patch Changes
+
+- b242e7b: Name the language SPARQL-RL in the package description and README.
+  - @kurrawongai/codemirror-lang-sparql12@0.9.1
+
 ## 0.9.0
 
 ### Minor Changes
