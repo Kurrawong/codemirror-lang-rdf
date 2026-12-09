@@ -18,12 +18,28 @@ if (result.text) console.log(result.text, result.warnings ?? []);
 else console.log(result.diagnostics);
 ```
 
-`SET` lowers to `BIND` plus `FILTER(BOUND(...))`; SRL `NOT` lowers to `FILTER
-NOT EXISTS`. `GROUP BY ?k { ... } [ ?n := COUNT(*) ]` lowers to the subquery
-`{ SELECT ?k (COUNT(*) AS ?n) WHERE { ... } GROUP BY ?k }`, with a warning when
-the group pattern uses a variable that is bound earlier in the body but is not
-a `GROUP BY` variable: the subquery does not see the earlier value. A `GROUP`
-with neither `BY` variables nor aggregates returns a diagnostic. SRL's `NOT GROUND` and `WHERE GROUND` match only the input data, not
+`srlToSparql` follows the draft appendix "Translation of SPARQL-RL Text to
+SPARQL" (w3c/data-shapes, `srl-translation` branch):
+
+- `SET` lowers to `BIND` plus `FILTER(BOUND(...))`. When a later element uses
+  the variable, everything before it is closed into a `{ ... }` group, so a
+  later pattern cannot bind a variable that the `SET` failed to bind.
+- SRL `NOT` lowers to `FILTER NOT EXISTS`.
+- `GROUP BY ?k { ... } [ ?n := COUNT(*) ]` lowers to the subquery
+  `{ SELECT ?k (COUNT(*) AS ?n) WHERE { ... } GROUP BY ?k }`. A repeated key is
+  written once. `MIN`, `MAX` and `SUM` results get a `FILTER(BOUND(...))` after
+  the subquery, because an aggregate error removes the group in SRL.
+- A key bound before the `GROUP` and not inside its pattern is seeded with
+  `{ SELECT DISTINCT ?k WHERE { ... } }` over the elements before the `GROUP`.
+- `GROUP BY ?k { ... } []` lowers to `SELECT DISTINCT ?k`. A `GROUP` with no
+  keys and no aggregates projects a fresh `COUNT(*)`.
+- Each blank node label in the body becomes one variable (`?_t0`, `?_t1`,
+  ...), because SPARQL does not allow a label in two basic graph patterns.
+  Head blank nodes stay blank nodes.
+
+Conversion warns when a group pattern uses a variable that is bound earlier in
+the body but is not a `GROUP BY` variable: the subquery does not see the
+earlier value. SRL's `NOT GROUND` and `WHERE GROUND` match only the input data, not
 inferred triples, and SPARQL cannot tell the two apart. They lower to a
 `GRAPH <{baseGraph}> { ... }` pattern with a warning. The placeholder is
 deliberately not a valid IRI: replace it with a named graph holding the input
