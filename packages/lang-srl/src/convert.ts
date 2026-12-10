@@ -1,4 +1,4 @@
-import type { Tree } from '@lezer/common';
+import type { SyntaxNode, Tree } from '@lezer/common';
 import { parser as sparqlParser } from '@kurrawongai/codemirror-lang-sparql12';
 import { srlConformanceDiagnosticsForTree } from './conformance';
 
@@ -197,15 +197,158 @@ function expandRuleIri(source: string, ruleName: Span): string {
   return match ? `<${match[1]}${local}>` : name;
 }
 
+function nodeAt(tree: Tree, span: Span): SyntaxNode | undefined {
+  let node: SyntaxNode | null = tree.resolveInner(span.from, 1);
+  while (node && !(node.name === span.name && node.from === span.from && node.to === span.to)) node = node.parent;
+  return node ?? undefined;
+}
+
+const PATTERN_ITEMS = new Set(['TriplesBlock', 'Filter', 'Negation', 'Assignment', 'GroupAggregate']);
+/** Aggregates that can raise an error. An error removes the group in SRL and leaves the variable unbound in SPARQL. */
+const GUARDED_AGGREGATES = new Set(['KwMIN', 'KwMAX', 'KwSUM']);
+
+function patternItems(container: SyntaxNode): SyntaxNode[] {
+  const items: SyntaxNode[] = [];
+  for (let child = container.firstChild; child; child = child.nextSibling) if (PATTERN_ITEMS.has(child.name)) items.push(child);
+  return items;
+}
+
+/**
+ * Translate a rule body as in "Translation of SPARQL-RL Text to SPARQL"
+ * (`trPatternText` and `trGroupText`), with the simplifications of its
+ * companion appendix: a close only where a later element uses a guarded
+ * variable, and a key sub-query only where a key bound before the GROUP is
+ * not bound inside its pattern. Text between the elements is copied, so the
+ * layout of the rule is kept. `baseGraph` is undefined inside `WHERE GROUND`.
+ */
+function translateRuleBody(
+  source: string,
+  all: Span[],
+  ruleVars: Set<string>,
+  body: SyntaxNode,
+  baseGraph: string | undefined,
+  diagnostics: ConversionDiagnostic[],
+): string {
+  const used = new Set(ruleVars);
+  let counter = 0;
+  const freshVar = (): string => {
+    let name: string;
+    do name = `_t${counter++}`; while (used.has(name));
+    used.add(name);
+    return `?${name}`;
+  };
+  const labels = new Map<string, string>();
+  const bnodeVar = (label: string): string => {
+    if (!labels.has(label)) labels.set(label, freshVar());
+    return labels.get(label)!;
+  };
+  const text = (node: SyntaxNode) => source.slice(node.from, node.to);
+  const nameOf = (variable: SyntaxNode) => source.slice(variable.from + 1, variable.to);
+  // A blank node label is one variable for the whole body, so each label token becomes that variable.
+  const copy = (node: SyntaxNode): string => {
+    const found = within(all, node, 'BlankNodeLabel').sort((a, b) => a.from - b.from);
+    const inserts = found.map((label) => ({ from: label.from - node.from, to: label.to - node.from, insert: bnodeVar(source.slice(label.from + 2, label.to)) }));
+    return replace(text(node), inserts);
+  };
+  const varsOf = (node: SyntaxNode) => varsIn(all, source, node);
+  const binds = (item: SyntaxNode): string[] => {
+    if (item.name === 'TriplesBlock') return [...varsOf(item)];
+    if (item.name === 'Assignment') return item.getChildren('Var').slice(0, 1).map(nameOf);
+    if (item.name === 'GroupAggregate') {
+      const keys = item.getChild('ListVars')?.getChildren('Var') ?? [];
+      const results = item.getChild('AggregationAssignments')?.getChildren('AggregationAssignment') ?? [];
+      return [...keys.map(nameOf), ...results.flatMap((result) => result.getChildren('Var').slice(0, 1).map(nameOf))];
+    }
+    return [];
+  };
+  const close = (out: string) => ` { ${out.trim()} }`;
+
+  const translateGroup = (group: SyntaxNode, before: string, scope: Set<string>): { text: string; guarded: string[] } | undefined => {
+    const pattern = group.getChild('GroupPattern');
+    if (!pattern) return undefined;
+    const keys: SyntaxNode[] = [];
+    for (const key of group.getChild('ListVars')?.getChildren('Var') ?? [])
+      if (!keys.some((seen) => nameOf(seen) === nameOf(key))) keys.push(key);
+    const results = group.getChild('AggregationAssignments')?.getChildren('AggregationAssignment') ?? [];
+    const projection: string[] = keys.map(text);
+    const guarded: string[] = [];
+    for (const result of results) {
+      const variable = result.getChild('Var');
+      const aggregate = result.getChild('AggregationFunction');
+      if (!variable || !aggregate) return undefined;
+      projection.push(`(${copy(aggregate)} AS ${text(variable)})`);
+      if (aggregate.firstChild && GUARDED_AGGREGATES.has(aggregate.firstChild.name)) guarded.push(text(variable));
+    }
+    const keysBefore = keys.filter((key) => scope.has(nameOf(key)));
+    let inner = translatePattern(pattern, new Set(keysBefore.map(nameOf)));
+    const boundInside = new Set(patternItems(pattern).flatMap(binds));
+    if (keysBefore.some((key) => !boundInside.has(nameOf(key))))
+      inner = `{ { SELECT DISTINCT ${keysBefore.map(text).join(' ')} WHERE { ${before.trim()} } } ${inner.slice(1, -1).trim()} }`;
+    const guards = guarded.map((variable) => ` FILTER(BOUND(${variable}))`).join('');
+    if (!keys.length) {
+      if (!results.length) projection.push(`(COUNT(*) AS ${freshVar()})`);
+      return { text: `{ SELECT ${projection.join(' ')} WHERE ${inner} }${guards}`, guarded };
+    }
+    if (!results.length) return { text: `{ SELECT DISTINCT ${projection.join(' ')} WHERE ${inner} }`, guarded };
+    return { text: `{ SELECT ${projection.join(' ')} WHERE ${inner} GROUP BY ${keys.map(text).join(' ')} }${guards}`, guarded };
+  };
+
+  function translatePattern(container: SyntaxNode, scopeBefore: Set<string>): string {
+    const items = patternItems(container);
+    const scope = new Set(scopeBefore);
+    let out = '';
+    let position = container.from + 1;
+    items.forEach((item, index) => {
+      out += source.slice(position, item.from);
+      position = item.to;
+      const later = items.slice(index + 1);
+      const usedLater = (variable: string) => later.some((next) => varsOf(next).has(variable.slice(1)));
+      if (item.name === 'TriplesBlock' || item.name === 'Filter') {
+        out += copy(item);
+      } else if (item.name === 'Negation') {
+        const nested = item.getChild('BodyPattern');
+        if (!nested) {
+          diagnostics.push({ from: item.from, to: item.to, message: 'This NOT pattern cannot be converted.' });
+          return;
+        }
+        const inner = translatePattern(nested, scope);
+        out += item.getChild('KwGROUND') && baseGraph ? `FILTER NOT EXISTS { GRAPH ${baseGraph} ${inner} }` : `FILTER NOT EXISTS ${inner}`;
+      } else if (item.name === 'Assignment') {
+        const variable = item.getChild('Var');
+        const expression = item.getChild('Expression');
+        if (!variable || !expression) {
+          diagnostics.push({ from: item.from, to: item.to, message: 'This SET assignment cannot be converted.' });
+          return;
+        }
+        out += `BIND(${copy(expression)} AS ${text(variable)}) FILTER(BOUND(${text(variable)}))`;
+        if (usedLater(text(variable))) out = close(out);
+      } else {
+        const group = translateGroup(item, out, scope);
+        if (!group) {
+          diagnostics.push({ from: item.from, to: item.to, message: 'This GROUP cannot be converted.' });
+          return;
+        }
+        out += group.text;
+        if (group.guarded.some(usedLater)) out = close(out);
+      }
+      for (const name of binds(item)) scope.add(name);
+    });
+    return `{${out}${source.slice(position, container.to - 1)}}`;
+  }
+
+  return translatePattern(body, new Set());
+}
+
 /**
  * Lower one simple SRL rule or DATA block to SPARQL.
  *
  * `SET ( ?x := expr )` becomes `BIND(expr AS ?x) FILTER(BOUND(?x))`, bare
  * `NOT { ... }` becomes `FILTER NOT EXISTS { ... }`, and
  * `GROUP BY ?k { ... } [ ?n := COUNT(*) ]` becomes
- * `{ SELECT ?k (COUNT(*) AS ?n) WHERE { ... } GROUP BY ?k }`. The source is never
- * guessed at: SRL constructs without a SPARQL query equivalent return ranges
- * suitable for CodeMirror diagnostics instead.
+ * `{ SELECT ?k (COUNT(*) AS ?n) WHERE { ... } GROUP BY ?k }`. Each blank node
+ * label in the body becomes a variable. See `translateRuleBody`. SRL
+ * constructs without a SPARQL query equivalent return ranges suitable for
+ * CodeMirror diagnostics instead.
  */
 export function srlToSparql(source: string, options: SrlToSparqlOptions = {}): ConversionResult {
   const tree = srlParser.parse(source);
@@ -256,78 +399,16 @@ export function srlToSparql(source: string, options: SrlToSparqlOptions = {}): C
   const warnings: ConversionDiagnostic[] = [];
   const whereData = all.find((node) => node.name === 'KwGROUND' && rule.from < node.from && node.to <= body.from);
   if (whereData) warnings.push(baseGraphWarning(whereData.from, whereData.to, 'WHERE GROUND', baseGraph));
-
-  const changes: { from: number; to: number; insert: string }[] = [];
-  const groups = within(all, body, 'GroupAggregate');
-  const inGroup = (node: Span) => groups.some((group) => group.from <= node.from && node.to <= group.to);
-  const assignmentChange = (assignment: Span) => {
-    const variable = within(all, assignment, 'Var')[0];
-    const expression = within(all, assignment, 'Expression')[0];
-    if (!variable || !expression) {
-      diagnostics.push({ from: assignment.from, to: assignment.to, message: 'This SET assignment cannot be converted.' });
-      return undefined;
-    }
-    return {
-      from: assignment.from,
-      to: assignment.to,
-      insert: `BIND(${source.slice(expression.from, expression.to)} AS ${source.slice(variable.from, variable.to)}) FILTER(BOUND(${source.slice(variable.from, variable.to)}))`,
-    };
-  };
-  for (const assignment of within(all, body, 'Assignment')) {
-    if (inGroup(assignment)) continue;
-    const change = assignmentChange(assignment);
-    if (change) changes.push(change);
-  }
-  for (const group of groups) {
-    const pattern = within(all, group, 'GroupPattern')[0];
-    const keys = within(all, group, 'ListVars').flatMap((list) => within(all, list, 'Var'));
-    const aggregations = within(all, group, 'AggregationAssignment').map((assignment) => ({
-      variable: within(all, assignment, 'Var')[0],
-      aggregate: within(all, assignment, 'AggregationFunction')[0],
-    }));
-    if (!pattern || aggregations.some(({ variable, aggregate }) => !variable || !aggregate)) {
-      diagnostics.push({ from: group.from, to: group.to, message: 'This GROUP cannot be converted.' });
-      continue;
-    }
-    if (!keys.length && !aggregations.length) {
-      diagnostics.push({ from: group.from, to: group.to, message: 'A GROUP with no BY variables and no aggregates has no SPARQL equivalent.' });
-      continue;
-    }
-    const inner = replace(
-      source.slice(pattern.from, pattern.to),
-      within(all, pattern, 'Assignment').flatMap((assignment) => {
-        const change = assignmentChange(assignment);
-        return change ? [{ ...change, from: change.from - pattern.from, to: change.to - pattern.from }] : [];
-      }),
-    );
-    const keyList = keys.map((key) => source.slice(key.from, key.to)).join(' ');
-    const projection = [
-      keyList,
-      ...aggregations.map(({ variable, aggregate }) =>
-        `(${source.slice(aggregate.from, aggregate.to)} AS ${source.slice(variable.from, variable.to)})`),
-    ].filter(Boolean).join(' ');
-    changes.push({
-      from: group.from,
-      to: group.to,
-      insert: `{ SELECT ${projection} WHERE ${inner}${keyList ? ` GROUP BY ${keyList}` : ''} }`,
-    });
-  }
   for (const negation of within(all, body, 'Negation')) {
     const nested = within(all, negation, 'BodyPattern')[0];
-    if (!nested) {
-      diagnostics.push({ from: negation.from, to: negation.to, message: 'This NOT pattern cannot be converted.' });
-      continue;
-    }
-    const inner = source.slice(nested.from, nested.to);
-    const notData = all.find((node) => node.name === 'KwGROUND' && negation.from < node.from && node.to <= nested.from);
+    const notData = nested && all.find((node) => node.name === 'KwGROUND' && negation.from < node.from && node.to <= nested.from);
     // Inside WHERE GROUND everything already matches the base graph.
     if (notData && !whereData) warnings.push(baseGraphWarning(negation.from, nested.from, 'NOT GROUND', baseGraph));
-    changes.push({
-      from: negation.from,
-      to: negation.to,
-      insert: notData && !whereData ? `FILTER NOT EXISTS { GRAPH ${baseGraph} ${inner} }` : `FILTER NOT EXISTS ${inner}`,
-    });
   }
+
+  const bodyNode = nodeAt(tree, body);
+  if (!bodyNode) return { diagnostics: [{ from: rule.from, to: rule.to, message: 'This rule does not have one convertible head and body.' }] };
+  const convertedBody = translateRuleBody(source, all, varsIn(all, source, rule), bodyNode, whereData ? undefined : baseGraph, diagnostics);
   if (diagnostics.length) return { diagnostics };
 
   const elements = bodyElements(all, body, ['TriplesBlock', 'Negation', 'Filter', 'Assignment', 'GroupAggregate']);
@@ -365,7 +446,6 @@ export function srlToSparql(source: string, options: SrlToSparqlOptions = {}): C
 
   const prologue = source.slice(0, rule.from);
   const ruleIriComment = ruleName ? `# SRL rule IRI: ${expandRuleIri(source, ruleName)}\n` : '';
-  const convertedBody = replace(source.slice(body.from, body.to), changes.map((change) => ({ ...change, from: change.from - body.from, to: change.to - body.from })));
   const where = whereData ? `{ GRAPH ${baseGraph} ${convertedBody} }` : convertedBody;
   const text = `${prologue}${ruleIriComment}${form === 'construct' ? 'CONSTRUCT' : 'INSERT'} ${source.slice(heads[0].from, heads[0].to)} WHERE ${where}\n`;
   return withWarnings(checkedSparqlResult(text, rule), warnings);

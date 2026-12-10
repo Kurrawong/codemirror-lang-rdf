@@ -185,7 +185,7 @@ describe('explicit SRL/SPARQL conversion', () => {
     expect(result.warnings).toBeUndefined();
     expect(result.text).toBe(
       'CONSTRUCT { ?s :count ?n } WHERE { ?s a :C . '
-        + '{ SELECT ?s (COUNT(DISTINCT ?o) AS ?n) (MAX(?o) AS ?m) WHERE { ?s :p ?o } GROUP BY ?s } }\n'
+        + '{ SELECT ?s (COUNT(DISTINCT ?o) AS ?n) (MAX(?o) AS ?m) WHERE { ?s :p ?o } GROUP BY ?s } FILTER(BOUND(?m)) }\n'
     );
   });
 
@@ -194,22 +194,44 @@ describe('explicit SRL/SPARQL conversion', () => {
     expect(result.diagnostics).toEqual([]);
     expect(result.text).toBe(
       'CONSTRUCT { :all :total ?t } WHERE { '
-        + '{ SELECT (SUM(?z) AS ?t) WHERE { ?s :p ?o BIND(?o + 1 AS ?z) FILTER(BOUND(?z)) } } }\n'
+        + '{ SELECT (SUM(?z) AS ?t) WHERE { ?s :p ?o BIND(?o + 1 AS ?z) FILTER(BOUND(?z)) } } FILTER(BOUND(?t)) }\n'
     );
   });
 
-  it('lowers GROUP BY with an empty aggregate list to a grouping-only subquery', () => {
+  it('lowers GROUP BY with an empty aggregate list to SELECT DISTINCT over the keys', () => {
     const result = srlToSparql('RULE { ?s a :Seen } WHERE { GROUP BY ?s { ?s :p ?o } [] }');
-    expect(result.text).toBe('CONSTRUCT { ?s a :Seen } WHERE { { SELECT ?s WHERE { ?s :p ?o } GROUP BY ?s } }\n');
+    expect(result.text).toBe('CONSTRUCT { ?s a :Seen } WHERE { { SELECT DISTINCT ?s WHERE { ?s :p ?o } } }\n');
   });
 
-  it('refuses a GROUP with neither BY variables nor aggregates', () => {
-    const source = 'RULE {} WHERE { GROUP { ?s :p ?o } [] }';
-    const result = srlToSparql(source);
-    expect(result.text).toBeUndefined();
-    expect(result.diagnostics).toEqual([
-      expect.objectContaining({ from: source.indexOf('GROUP'), message: expect.stringContaining('no SPARQL equivalent') }),
-    ]);
+  it('projects a fresh COUNT(*) for a GROUP with neither BY variables nor aggregates', () => {
+    const result = srlToSparql('RULE {} WHERE { GROUP { ?s :p ?o } [] }');
+    expect(result).toEqual({ text: 'CONSTRUCT {} WHERE { { SELECT (COUNT(*) AS ?_t0) WHERE { ?s :p ?o } } }\n', diagnostics: [] });
+  });
+
+  it('writes a repeated GROUP key once', () => {
+    const result = srlToSparql('RULE { ?s :n ?n } WHERE { GROUP BY ?s ?s { ?s :p ?o } [ ?n := COUNT(*) ] }');
+    expect(result.text).toBe('CONSTRUCT { ?s :n ?n } WHERE { { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s :p ?o } GROUP BY ?s } }\n');
+  });
+
+  it('seeds a GROUP key that is bound before the GROUP and not inside it', () => {
+    const result = srlToSparql('RULE { ?s :n ?n } WHERE { ?s a :C . GROUP BY ?s { ?o :p ?v FILTER(?v > ?s) } [ ?n := COUNT(*) ] }');
+    expect(result.text).toBe('CONSTRUCT { ?s :n ?n } WHERE { ?s a :C . '
+      + '{ SELECT ?s (COUNT(*) AS ?n) WHERE { { SELECT DISTINCT ?s WHERE { ?s a :C . } } ?o :p ?v FILTER(?v > ?s) } GROUP BY ?s } }\n');
+  });
+
+  it('closes the group after SET when a later element uses its variable (W3C eval-assign-03)', () => {
+    const result = srlToSparql('RULE { :Z ?p :z } WHERE { SET(?x := 1/0) :s ?p ?x }');
+    expect(result.text).toBe('CONSTRUCT { :Z ?p :z } WHERE { { BIND(1/0 AS ?x) FILTER(BOUND(?x)) } :s ?p ?x }\n');
+  });
+
+  it('closes the group after a guarded aggregate that a later element uses', () => {
+    const result = srlToSparql('RULE { ?s :n ?m } WHERE { GROUP BY ?s { ?s :p ?v } [ ?m := MIN(?v) ] ?s :q ?m }');
+    expect(result.text).toBe('CONSTRUCT { ?s :n ?m } WHERE { { { SELECT ?s (MIN(?v) AS ?m) WHERE { ?s :p ?v } GROUP BY ?s } FILTER(BOUND(?m)) } ?s :q ?m }\n');
+  });
+
+  it('replaces each body blank node label with one variable and keeps head blank nodes', () => {
+    const result = srlToSparql('RULE { ?x :u _:h } WHERE { ?x :e _:v-1 . NOT { _:v-1 :r ?r } }');
+    expect(result.text).toBe('CONSTRUCT { ?x :u _:h } WHERE { ?x :e ?_t0 . FILTER NOT EXISTS { ?_t0 :r ?r } }\n');
   });
 
   it('warns when a GROUP pattern uses a variable bound earlier that is not grouped on', () => {
