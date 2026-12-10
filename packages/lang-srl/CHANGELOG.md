@@ -1,5 +1,16 @@
 # @kurrawongai/codemirror-lang-srl
 
+## 0.10.0
+
+### Minor Changes
+
+- e4a4704: Make `srlToSparql` follow the draft "Translation of SPARQL-RL Text to SPARQL": close the group after `SET` and after a guarded aggregate when a later element uses the variable, seed GROUP keys bound before the GROUP, guard `MIN`, `MAX` and `SUM` results, write a repeated GROUP key once, convert `GROUP { ... } []` and `GROUP BY ?k { ... } []`, and replace body blank node labels with variables.
+
+### Patch Changes
+
+- b242e7b: Name the language SPARQL-RL in the package description and README.
+  - @kurrawongai/codemirror-lang-sparql12@0.10.0
+
 ## 0.9.0
 
 ### Minor Changes
